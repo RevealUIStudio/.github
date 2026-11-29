@@ -58,55 +58,92 @@ jobs:
 ## duplicate-open-pr (composite)
 
 Closes a newly opened PR when its changed-path set overlaps an **older**
-open PR against the same base at Jaccard ≥ 0.8. Check context name is
-exactly `duplicate-open-pr`. Runs via `pull_request_target` on the
-**base** branch so Cursor snowflake heads still hit the lock.
+open PR against the same base at Jaccard >= 0.8. Runs from the **default**
+branch through `workflow_run` of the caller's unprivileged `PR Event Relay`
+workflow, so Cursor snowflake heads still hit the lock. A base-loaded PR
+trigger is blocked by default from Dec 2, 2026. The action resolves the open
+same-repo PR at the relay run's exact head through the API.
 
 Does not require a GAP id in the branch name. Path overlap is the key.
 A 1-file follow-up against a larger sibling PR stays open (Jaccard stays
 low). Add `not-a-duplicate` to skip.
+
+### Relay (once per repo, shared with issue-leak-scan)
+
+```yaml
+name: PR Event Relay
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+permissions: {}
+jobs:
+  relay:
+    name: pr-event-relay
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Relay event
+        env:
+          ACTION: ${{ github.event.action }}
+        run: echo "relay $ACTION"
+```
 
 ### Caller (thin)
 
 ```yaml
 name: duplicate-open-pr
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize]
+  workflow_run:
+    workflows: [PR Event Relay]
+    types: [completed]
 permissions:
   contents: read
   pull-requests: write
+concurrency:
+  group: duplicate-open-pr-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
 jobs:
   duplicate-open-pr:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: RevealUIStudio/.github/.github/actions/duplicate-open-pr@<pin-sha>
 ```
 
-Do not checkout the PR head in this job.
+Do not checkout the PR head in this job. The check run lands on the default
+branch commit, not the PR head, so it cannot be a required check; the lock
+acts by commenting on and closing the newer PR.
 
 ## issue-leak-scan (reusable workflow)
 
 Scans issue/PR/comment bodies via gitleaks + `.gitleaks.issues.toml` on the
-consumer default branch. Not a required status check → `workflow_call` is fine.
+consumer default branch, plus the secret-backed client name scan. Not a
+required status check, so `workflow_call` is fine. PR bodies arrive through
+`workflow_run` of the relay above; the reusable resolves the open PR at the
+relay run's exact head (fork heads by head ref) and reads its body as data.
 
 ```yaml
 name: Issue + PR Body Leak Scan
 on:
   issues: { types: [opened, edited] }
-  pull_request_target: { types: [opened, edited] }
   issue_comment: { types: [created, edited] }
+  workflow_run: { workflows: [PR Event Relay], types: [completed] }
 permissions:
   issues: write
   pull-requests: write
   contents: read
 concurrency:
-  group: leak-scan-${{ github.event.issue.number || github.event.pull_request.number }}-${{ github.event.action }}
+  group: leak-scan-${{ github.event.issue.number || github.event.workflow_run.head_sha }}-${{ github.event.action }}
   cancel-in-progress: false
 jobs:
   scan:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request'
     uses: RevealUIStudio/.github/.github/workflows/issue-leak-scan-reusable.yml@<pin-sha>
-    secrets: inherit
+    secrets:
+      client_leak_patterns: ${{ secrets.CLIENT_LEAK_PATTERNS }}
 ```
+
+Pass that one secret only. Never `secrets: inherit`.
